@@ -1,0 +1,742 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>屏幕共享 - 演示者</title>
+    <script src="https://cdn.socket.io/4.5.0/socket.io.min.js"></script>
+    <style>
+        body {
+            font-family: Arial, sans-serif;
+            margin: 0;
+            padding: 20px;
+            background-color: #f5f5f5;
+        }
+        .container {
+            max-width: 1200px;
+            margin: 0 auto;
+            background-color: white;
+            padding: 20px;
+            border-radius: 8px;
+            box-shadow: 0 2px 10px rgba(0,0,0,0.1);
+        }
+        h1 {
+            color: #333;
+            text-align: center;
+        }
+        .status {
+            padding: 10px;
+            margin: 10px 0;
+            border-radius: 4px;
+            text-align: center;
+        }
+        .status.connected {
+            background-color: #d4edda;
+            color: #155724;
+        }
+        .status.disconnected {
+            background-color: #f8d7da;
+            color: #721c24;
+        }
+        .controls {
+            display: flex;
+            justify-content: center;
+            gap: 10px;
+            margin: 20px 0;
+        }
+        button {
+            padding: 10px 20px;
+            background-color: #007bff;
+            color: white;
+            border: none;
+            border-radius: 4px;
+            cursor: pointer;
+            font-size: 16px;
+        }
+        button:hover {
+            background-color: #0056b3;
+        }
+        button:disabled {
+            background-color: #6c757d;
+            cursor: not-allowed;
+        }
+        #preview {
+            width: 100%;
+            max-width: 800px;
+            margin: 0 auto;
+            display: block;
+            border: 1px solid #ddd;
+            border-radius: 4px;
+        }
+        .info {
+            text-align: center;
+            margin-top: 20px;
+            color: #666;
+        }
+        #viewerCount {
+            font-weight: bold;
+            color: #007bff;
+        }
+        .quality-controls {
+            display: flex;
+            justify-content: center;
+            gap: 10px;
+            margin: 10px 0;
+        }
+        .quality-controls select {
+            padding: 5px 10px;
+            border-radius: 4px;
+            border: 1px solid #ddd;
+        }
+    </style>
+</head>
+<body>
+    <div class="container">
+        <h1>屏幕共享 - 演示者</h1>
+        
+        <div class="quality-controls">
+            <label>质量设置:
+                <select id="quality">
+                    <option value="high">高质量</option>
+                    <option value="medium" selected>中等质量</option>
+                    <option value="low">低质量</option>
+                </select>
+            </label>
+            <label>帧率:
+                <select id="frameRate">
+                    <option value="30">30 fps</option>
+            <label style="margin-left:8px;">UDP 仅用 (LAN 优先):
+                <input type="checkbox" id="udpOnlyChk">
+            </label>
+                    <option value="15" selected>15 fps</option>
+                    <option value="10">10 fps</option>
+                    <option value="5">5 fps</option>
+                </select>
+            </label>
+            <label>分辨率:
+                <select id="resolution">
+                    <option value="3840x2160">3840×2160 (4K)</option>
+                    <option value="1920x1080" selected>1920×1080 (1080p)</option>
+                    <option value="1280x720">1280×720 (720p)</option>
+                    <option value="854x480">854×480 (480p)</option>
+                </select>
+            </label>
+            <label style="margin-left:10px;">
+                <input type="checkbox" id="autoCapture"> 自动捕捉
+            </label>
+            <label style="margin-left:10px;">
+                <input type="checkbox" id="captureEntireChk" checked> 捕获整个屏幕
+            </label>
+        </div>
+        
+        <div class="controls">
+            <button id="startBtn">开始共享</button>
+            <button id="stopBtn" disabled>停止共享</button>
+            <button id="switchBtn" disabled>切换共享屏幕</button>
+            <button id="addSourceBtn">添加源</button>
+            <label style="margin-left:8px;">自动切换:
+                <input type="checkbox" id="autoSwitchChk">
+            </label>
+            <label style="margin-left:8px;">跟随画面变化自动切换:
+                <input type="checkbox" id="autoFollowChk">
+            </label>
+            <label style="margin-left:8px;">间隔(s):
+                <input id="autoInterval" type="number" value="10" min="1" style="width:60px">
+            </label>
+        </div>
+        
+        <div id="status" class="status disconnected">未连接</div>
+        
+        <video id="preview" autoplay muted></video>
+        
+        <div class="info">
+            <p>当前观众数量: <span id="viewerCount">0</span></p>
+            <p>将观众链接分享给他人: <span id="viewerLink"></span></p>
+        </div>
+    </div>
+
+    <script>
+        // WebRTC-based presenter: create a RTCPeerConnection per viewer and signal via Socket.IO
+        const socket = io();
+        const preview = document.getElementById('preview');
+        const startBtn = document.getElementById('startBtn');
+        const stopBtn = document.getElementById('stopBtn');
+        const statusDiv = document.getElementById('status');
+        const viewerCount = document.getElementById('viewerCount');
+    const viewerLink = document.getElementById('viewerLink');
+    const switchBtn = document.getElementById('switchBtn');
+    const resolutionSelect = document.getElementById('resolution');
+    const frameRateSelect = document.getElementById('frameRate');
+    const captureEntireChk = document.getElementById('captureEntireChk');
+
+        viewerLink.textContent = window.location.origin + '/viewer';
+
+    let localStream = null;
+        const pcs = {}; // viewerId -> RTCPeerConnection
+    const autoCaptureCheckbox = document.getElementById('autoCapture');
+    let autoCaptureEnabled = false;
+    let autoCaptureRetries = 0;
+    const MAX_AUTO_RETRIES = 5;
+
+    let rtcConfig = { iceServers: [{ urls: 'stun:stun.l.google.com:19302' }] };
+    const udpOnlyChk = document.getElementById('udpOnlyChk');
+
+        // Fetch rtcConfig from server /config if available
+        async function loadRtcConfigFromServer() {
+            try {
+                const res = await fetch('/config');
+                if (res.ok) {
+                    const data = await res.json();
+                    if (data && data.iceServers) rtcConfig = { iceServers: data.iceServers };
+                    console.log('Loaded rtcConfig from server', rtcConfig);
+                }
+            } catch (e) {
+                console.warn('Failed to load rtcConfig from server', e);
+            }
+        }
+
+        socket.on('connect', () => {
+            statusDiv.textContent = '已连接到信令服务器';
+            statusDiv.className = 'status connected';
+            socket.emit('presenter_register');
+            // attempt to load ICE servers config from backend
+            loadRtcConfigFromServer();
+        });
+
+        socket.on('viewer_count', (data) => {
+            viewerCount.textContent = data.count;
+        });
+
+        // New viewer joined -> create PC and send offer
+        socket.on('viewer_joined', async (data) => {
+            const viewerId = data.viewer_id;
+            console.log('viewer joined', viewerId);
+            if (!localStream) return;
+
+            const usedRtc = (udpOnlyChk && udpOnlyChk.checked) ? { iceServers: [] } : rtcConfig;
+            const pc = new RTCPeerConnection(usedRtc);
+            pcs[viewerId] = pc;
+
+            // add tracks
+            localStream.getTracks().forEach(t => pc.addTrack(t, localStream));
+
+            pc.onicecandidate = (ev) => {
+                if (!ev.candidate) return;
+                const c = ev.candidate;
+                // if UDP-only is requested, only forward UDP candidates
+                const candStr = (c && c.candidate) ? c.candidate : '';
+                const isUdp = (c && c.protocol === 'udp') || /\budp\b/i.test(candStr);
+                if (udpOnlyChk && udpOnlyChk.checked && !isUdp) {
+                    // drop non-UDP candidate
+                    console.log('Dropping non-UDP candidate (presenter):', candStr);
+                    return;
+                }
+                socket.emit('ice-candidate', { to: viewerId, candidate: c });
+            };
+
+            try {
+                const offer = await pc.createOffer();
+                await pc.setLocalDescription(offer);
+                socket.emit('offer', { to: viewerId, sdp: pc.localDescription });
+            } catch (err) {
+                console.error('createOffer error', err);
+            }
+        });
+
+        // viewer answered
+        socket.on('answer', async (data) => {
+            const from = data.from;
+            const sdp = data.sdp;
+            const pc = pcs[from];
+            if (!pc) return;
+            try {
+                await pc.setRemoteDescription(sdp);
+            } catch (err) {
+                console.error('setRemoteDescription error', err);
+            }
+        });
+
+        socket.on('ice-candidate', async (data) => {
+            const from = data.from;
+            const candidate = data.candidate;
+            const pc = pcs[from];
+            if (pc && candidate) {
+                // If UDP-only is checked, ignore TCP candidates from viewers
+                const candStr = (candidate && candidate.candidate) ? candidate.candidate : '';
+                const isUdp = (candidate && candidate.protocol === 'udp') || /\budp\b/i.test(candStr);
+                if (udpOnlyChk && udpOnlyChk.checked && !isUdp) {
+                    console.log('Ignoring non-UDP candidate (presenter recv):', candStr);
+                    return;
+                }
+                try { await pc.addIceCandidate(candidate); } catch (e) { console.warn(e); }
+            }
+        });
+
+        socket.on('viewer_left', (data) => {
+            const vid = data.viewer_id;
+            if (pcs[vid]) {
+                pcs[vid].close();
+                delete pcs[vid];
+            }
+        });
+
+    // multiple sources support for automatic switching
+    const capturedSources = []; // array of MediaStream
+    const capturedVideos = []; // hidden video elements for sampling
+    const lastFrames = []; // previous ImageData buffers for diffing
+    let currentSourceIndex = -1;
+    let autoSwitchTimer = null;
+    let autoFollowTimer = null;
+    let followStableCount = 0; // hysteresis counter
+
+    const addSourceBtn = document.getElementById('addSourceBtn');
+    const autoSwitchChk = document.getElementById('autoSwitchChk');
+    const autoIntervalInput = document.getElementById('autoInterval');
+    const autoFollowChk = document.getElementById('autoFollowChk');
+
+        // add a new display source (user will be prompted)
+        async function addSource() {
+            try {
+                    const options = buildGetDisplayMediaOptions();
+                    const stream = await navigator.mediaDevices.getDisplayMedia(options);
+                // keep the stream but don't replace currently active stream unless user chooses to
+                capturedSources.push(stream);
+                const addedIndex = capturedSources.length - 1;
+                console.log('Added source', addedIndex, stream);
+
+                // when track ends, remove this source
+                stream.getTracks().forEach(track => track.onended = () => {
+                    const idx = capturedSources.indexOf(stream);
+                    if (idx !== -1) capturedSources.splice(idx, 1);
+                    // if it was current, switch to next
+                    if (idx === currentSourceIndex) {
+                        if (capturedSources.length > 0) {
+                            currentSourceIndex = currentSourceIndex % capturedSources.length;
+                            switchToSource(currentSourceIndex);
+                        } else {
+                            // no more sources
+                            stopAutoSwitch();
+                            stopSharing();
+                        }
+                    }
+                });
+
+                // create hidden video element to sample frames for this stream
+                const hv = document.createElement('video');
+                hv.autoplay = true;
+                hv.muted = true;
+                hv.playsInline = true;
+                hv.style.display = 'none';
+                hv.srcObject = stream;
+                document.body.appendChild(hv);
+                capturedVideos.push(hv);
+                lastFrames.push(null);
+
+                // if there's no active localStream, make this the active one
+                if (!localStream) {
+                    localStream = stream;
+                    preview.srcObject = localStream;
+                    startBtn.disabled = true; stopBtn.disabled = false;
+                    switchBtn.disabled = false;
+                }
+
+                // if this is the first added source and no currentSourceIndex, set it
+                if (currentSourceIndex === -1) {
+                    currentSourceIndex = 0;
+                }
+                return addedIndex;
+            } catch (err) {
+                console.warn('addSource failed', err);
+                return -1;
+            }
+        }
+
+        addSourceBtn.addEventListener('click', addSource);
+
+        // switch to a captured source by index
+        async function switchToSource(index) {
+            if (!capturedSources.length) return;
+            index = ((index % capturedSources.length) + capturedSources.length) % capturedSources.length;
+            const newStream = capturedSources[index];
+            if (!newStream) return;
+
+            // replace tracks for all peer connections
+            for (const viewerId in pcs) {
+                const pc = pcs[viewerId];
+                if (!pc) continue;
+                let needRenegotiate = false;
+                const senders = pc.getSenders();
+                const newVideo = newStream.getVideoTracks()[0];
+                const newAudio = newStream.getAudioTracks()[0];
+                const videoSender = senders.find(s => s.track && s.track.kind === 'video');
+                const audioSender = senders.find(s => s.track && s.track.kind === 'audio');
+                if (videoSender && newVideo) {
+                    try { await videoSender.replaceTrack(newVideo); } catch (e) { console.warn('replaceTrack failed', e); needRenegotiate = true; }
+                }
+                if (audioSender && newAudio) {
+                    try { await audioSender.replaceTrack(newAudio); } catch (e) { console.warn('replaceTrack failed', e); needRenegotiate = true; }
+                }
+                if (needRenegotiate) {
+                    try {
+                        const offer = await pc.createOffer();
+                        await pc.setLocalDescription(offer);
+                        socket.emit('offer', { to: viewerId, sdp: pc.localDescription });
+                    } catch (e) { console.warn('renegotiate failed', e); }
+                }
+            }
+
+            // update preview and localStream reference
+            // only stop previous localStream if it's not stored in capturedSources
+            if (localStream && capturedSources.indexOf(localStream) === -1) localStream.getTracks().forEach(t => t.stop());
+            localStream = newStream;
+            preview.srcObject = localStream;
+            localStream.getTracks().forEach(track => track.onended = () => handleTrackEnded());
+            currentSourceIndex = index;
+        }
+
+        function startAutoSwitch() {
+            stopAutoSwitch();
+            const sec = Math.max(1, parseInt(autoIntervalInput.value, 10) || 10);
+            autoSwitchTimer = setInterval(() => {
+                if (!capturedSources.length) return;
+                const next = (currentSourceIndex + 1) % capturedSources.length;
+                switchToSource(next);
+            }, sec * 1000);
+            console.log('autoSwitch started, interval', sec);
+        }
+
+        function stopAutoSwitch() {
+            if (autoSwitchTimer) { clearInterval(autoSwitchTimer); autoSwitchTimer = null; }
+        }
+
+        autoSwitchChk.addEventListener('change', (e) => {
+            if (e.target.checked) startAutoSwitch(); else stopAutoSwitch();
+        });
+
+        // --- Auto-follow: sample each hidden video and pick the one with largest motion ---
+        const SAMPLE_W = 160, SAMPLE_H = 90; // sampling resolution
+        const FOLLOW_INTERVAL_MS = 1000; // how often to sample
+        const FOLLOW_THRESHOLD = 30000; // empirical change threshold
+
+        function computeFrameDiff(imgDataA, imgDataB) {
+            if (!imgDataA || !imgDataB) return Infinity;
+            const a = imgDataA.data, b = imgDataB.data;
+            let sum = 0;
+            // sample every 4th pixel for speed
+            for (let i = 0; i < a.length; i += 8) {
+                const da = Math.abs(a[i] - b[i]);
+                const db = Math.abs(a[i+1] - b[i+1]);
+                const dc = Math.abs(a[i+2] - b[i+2]);
+                sum += (da + db + dc);
+            }
+            return sum;
+        }
+
+        async function sampleAllSourcesAndFollow() {
+            if (!capturedVideos.length) return;
+            const canvas = document.createElement('canvas');
+            canvas.width = SAMPLE_W; canvas.height = SAMPLE_H;
+            const ctx = canvas.getContext('2d');
+            const scores = [];
+
+            for (let i = 0; i < capturedVideos.length; i++) {
+                const v = capturedVideos[i];
+                if (!v || v.readyState < 2) { scores.push(0); continue; }
+                try {
+                    ctx.drawImage(v, 0, 0, SAMPLE_W, SAMPLE_H);
+                    const img = ctx.getImageData(0, 0, SAMPLE_W, SAMPLE_H);
+                    const diff = computeFrameDiff(img, lastFrames[i]);
+                    scores.push(diff);
+                    lastFrames[i] = img;
+                } catch (e) {
+                    console.warn('sampling failed', e);
+                    scores.push(0);
+                }
+            }
+
+            // pick max score
+            let maxIdx = -1, maxScore = -1;
+            for (let i = 0; i < scores.length; i++) {
+                if (scores[i] > maxScore) { maxScore = scores[i]; maxIdx = i; }
+            }
+
+            if (maxScore > FOLLOW_THRESHOLD) {
+                // require stability: only switch after consecutive detections
+                if (maxIdx === currentSourceIndex) {
+                    followStableCount = 0; // already on it
+                } else {
+                    followStableCount++;
+                    // need 2 consecutive detections to avoid flapping
+                    if (followStableCount >= 2) {
+                        console.log('auto-follow switching to', maxIdx, 'score', maxScore);
+                        switchToSource(maxIdx);
+                        followStableCount = 0;
+                    }
+                }
+            } else {
+                followStableCount = 0;
+            }
+        }
+
+        function startAutoFollow() {
+            stopAutoFollow();
+            autoFollowTimer = setInterval(sampleAllSourcesAndFollow, Math.max(500, Math.min(5000, parseInt(autoIntervalInput.value, 10) * 1000)) );
+            console.log('autoFollow started');
+        }
+
+        function stopAutoFollow() {
+            if (autoFollowTimer) { clearInterval(autoFollowTimer); autoFollowTimer = null; }
+        }
+
+        autoFollowChk.addEventListener('change', (e) => {
+            if (e.target.checked) startAutoFollow(); else stopAutoFollow();
+        });
+
+
+        function parseResolution(value) {
+            const [w, h] = value.split('x').map(n => parseInt(n, 10));
+            return { width: w, height: h };
+        }
+
+        function getVideoConstraintsFromUI() {
+            const res = parseResolution(resolutionSelect.value);
+            const fps = parseInt(frameRateSelect.value, 10) || 15;
+            return {
+                width: { ideal: res.width },
+                height: { ideal: res.height },
+                frameRate: { ideal: fps }
+            };
+        }
+
+        function buildGetDisplayMediaOptions(preferredConstraints) {
+            const videoConstraints = preferredConstraints || getVideoConstraintsFromUI();
+            // if user prefers capturing entire screen, request displaySurface: 'monitor'
+            if (captureEntireChk && captureEntireChk.checked) {
+                // some browsers accept displaySurface constraint; set it as an ideal value
+                videoConstraints.displaySurface = 'monitor';
+            }
+            return { video: videoConstraints, audio: true };
+        }
+
+        startBtn.addEventListener('click', async () => {
+            try {
+                const options = buildGetDisplayMediaOptions();
+                localStream = await navigator.mediaDevices.getDisplayMedia(options);
+                preview.srcObject = localStream;
+                startBtn.disabled = true; stopBtn.disabled = false;
+                statusDiv.textContent = '正在共享屏幕';
+
+                // cleanup tracks end
+                localStream.getTracks().forEach(track => track.onended = () => handleTrackEnded());
+                // store initial local stream as a captured source so it can be part of auto-switch
+                if (capturedSources.indexOf(localStream) === -1) {
+                    capturedSources.push(localStream);
+                    currentSourceIndex = capturedSources.length - 1;
+                }
+                // enable switch button while sharing
+                switchBtn.disabled = false;
+                // reset auto-capture state
+                autoCaptureRetries = 0;
+                autoCaptureEnabled = !!autoCaptureCheckbox.checked;
+            } catch (err) {
+                console.error(err);
+                alert('无法获取屏幕: ' + err.message);
+            }
+        });
+
+        // Try to apply constraints to current video track. Returns true if successful.
+        async function applyVideoConstraintsToTrack(constraints) {
+            if (!localStream) return false;
+            const track = localStream.getVideoTracks()[0];
+            if (!track || typeof track.applyConstraints !== 'function') return false;
+            try {
+                await track.applyConstraints(constraints);
+                console.log('applyConstraints succeeded', constraints);
+                return true;
+            } catch (e) {
+                console.warn('applyConstraints failed', e);
+                return false;
+            }
+        }
+
+        // When user changes resolution or frameRate, try to apply constraints live; otherwise fall back to prompting via getDisplayMedia (switch)
+        resolutionSelect.addEventListener('change', async () => {
+            if (!localStream) return;
+            const videoConstraints = getVideoConstraintsFromUI();
+            const applied = await applyVideoConstraintsToTrack(videoConstraints);
+            if (!applied) {
+                // fallback to re-select screen (will prompt user)
+                await switchSharing(videoConstraints);
+            }
+        });
+
+        frameRateSelect.addEventListener('change', async () => {
+            if (!localStream) return;
+            const videoConstraints = getVideoConstraintsFromUI();
+            const applied = await applyVideoConstraintsToTrack(videoConstraints);
+            if (!applied) {
+                await switchSharing(videoConstraints);
+            }
+        });
+
+        // When a track ends unexpectedly, either stop or attempt auto-capture
+        async function handleTrackEnded() {
+            console.log('local display track ended');
+            // If user enabled auto-capture, attempt to re-capture
+            autoCaptureEnabled = !!autoCaptureCheckbox.checked;
+            if (autoCaptureEnabled) {
+                attemptAutoCapture();
+            } else {
+                stopSharing();
+            }
+        }
+
+        async function attemptAutoCapture() {
+            if (autoCaptureRetries >= MAX_AUTO_RETRIES) {
+                console.warn('auto capture max retries reached');
+                statusDiv.textContent = '自动捕捉失败，已达到最大重试次数';
+                autoCaptureEnabled = false;
+                return;
+            }
+            autoCaptureRetries++;
+            statusDiv.textContent = `尝试自动重新捕捉 (${autoCaptureRetries}/${MAX_AUTO_RETRIES})...`;
+            try {
+                const options = buildGetDisplayMediaOptions(preferredConstraints);
+                const newStream = await navigator.mediaDevices.getDisplayMedia(options);
+
+                // Replace tracks similar to switchSharing
+                for (const viewerId in pcs) {
+                    const pc = pcs[viewerId];
+                    if (!pc) continue;
+                    let needRenegotiate = false;
+
+                    const senders = pc.getSenders();
+                    const newVideo = newStream.getVideoTracks()[0];
+                    const newAudio = newStream.getAudioTracks()[0];
+
+                    const videoSender = senders.find(s => s.track && s.track.kind === 'video');
+                    const audioSender = senders.find(s => s.track && s.track.kind === 'audio');
+
+                    if (videoSender && newVideo) {
+                        try { await videoSender.replaceTrack(newVideo); } catch (e) { needRenegotiate = true; }
+                    }
+                    if (audioSender && newAudio) {
+                        try { await audioSender.replaceTrack(newAudio); } catch (e) { needRenegotiate = true; }
+                    }
+                    if (needRenegotiate) {
+                        try {
+                            const offer = await pc.createOffer();
+                            await pc.setLocalDescription(offer);
+                            socket.emit('offer', { to: viewerId, sdp: pc.localDescription });
+                        } catch (e) { console.warn('renegotiate failed', e); }
+                    }
+                }
+
+                // stop old tracks and set new stream
+                if (localStream) localStream.getTracks().forEach(t => t.stop());
+                localStream = newStream;
+                preview.srcObject = localStream;
+                localStream.getTracks().forEach(track => track.onended = () => handleTrackEnded());
+                statusDiv.textContent = '自动捕捉成功';
+                autoCaptureRetries = 0;
+            } catch (err) {
+                console.warn('auto capture attempt failed', err);
+                // retry after backoff
+                const backoffMs = Math.min(1000 * Math.pow(2, autoCaptureRetries - 1), 10000);
+                setTimeout(attemptAutoCapture, backoffMs);
+            }
+        }
+
+        function stopSharing() {
+            // stop active stream
+            if (localStream) {
+                try { localStream.getTracks().forEach(t => t.stop()); } catch (e) { console.warn(e); }
+                localStream = null;
+            }
+            // stop all captured sources
+            try {
+                capturedSources.forEach(s => { if (s) s.getTracks().forEach(t => t.stop()); });
+            } catch (e) { console.warn(e); }
+            capturedSources.length = 0;
+            currentSourceIndex = -1;
+            stopAutoSwitch();
+
+            preview.srcObject = null;
+            for (const id in pcs) { pcs[id].close(); delete pcs[id]; }
+            startBtn.disabled = false; stopBtn.disabled = true;
+            statusDiv.textContent = '屏幕共享已停止';
+            switchBtn.disabled = true;
+            autoCaptureEnabled = false;
+            autoCaptureRetries = 0;
+        }
+
+        stopBtn.addEventListener('click', stopSharing);
+        
+        // 切换共享：重新调用 getDisplayMedia，替换每个 peer connection 的发送轨道
+        async function switchSharing(preferredConstraints) {
+            // preferredConstraints (optional) can be passed to getDisplayMedia
+            if (!localStream) {
+                alert('当前没有在共享屏幕');
+                return;
+            }
+            try {
+                const videoOptions = preferredConstraints || getVideoConstraintsFromUI();
+                const newStream = await navigator.mediaDevices.getDisplayMedia({ video: videoOptions, audio: true });
+
+                // For each peer connection, try to replaceTrack; fallback to renegotiate if replaceTrack unsupported
+                for (const viewerId in pcs) {
+                    const pc = pcs[viewerId];
+                    if (!pc) continue;
+                    let needRenegotiate = false;
+
+                    const senders = pc.getSenders();
+                    const newVideo = newStream.getVideoTracks()[0];
+                    const newAudio = newStream.getAudioTracks()[0];
+
+                    const videoSender = senders.find(s => s.track && s.track.kind === 'video');
+                    const audioSender = senders.find(s => s.track && s.track.kind === 'audio');
+
+                    if (videoSender && newVideo) {
+                        try {
+                            await videoSender.replaceTrack(newVideo);
+                        } catch (e) {
+                            console.warn('video replaceTrack failed for', viewerId, e);
+                            needRenegotiate = true;
+                        }
+                    }
+                    if (audioSender && newAudio) {
+                        try {
+                            await audioSender.replaceTrack(newAudio);
+                        } catch (e) {
+                            console.warn('audio replaceTrack failed for', viewerId, e);
+                            needRenegotiate = true;
+                        }
+                    }
+
+                    if (needRenegotiate) {
+                        try {
+                            const offer = await pc.createOffer();
+                            await pc.setLocalDescription(offer);
+                            socket.emit('offer', { to: viewerId, sdp: pc.localDescription });
+                        } catch (e) {
+                            console.error('renegotiate failed for', viewerId, e);
+                        }
+                    }
+                }
+
+                // stop old tracks and update preview/localStream
+                if (localStream && capturedSources.indexOf(localStream) === -1) localStream.getTracks().forEach(t => t.stop());
+                localStream = newStream;
+                preview.srcObject = localStream;
+                localStream.getTracks().forEach(track => track.onended = () => stopSharing());
+            } catch (err) {
+                console.error('切换共享失败', err);
+                alert('切换共享失败: ' + err.message);
+            }
+        }
+
+        switchBtn.addEventListener('click', switchSharing);
+        window.addEventListener('beforeunload', () => { for (const id in pcs) pcs[id].close(); });
+    </script>
+</body>
+</html>
